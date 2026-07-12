@@ -1,15 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { StyleSheet, Text, View, TextInput, Button, FlatList, Pressable, Alert, Modal, ActivityIndicator } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { validateReading, getBadgeStyle } from './diabetesUtils';
 
 const STORAGE_KEY = '@diabetes_readings';
+const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000; // 90 يوماً بالملي ثانية
 
 const DiabetesScreen = () => {
     const [readings, setReadings] = useState([]);
     const [inputValue, setInputValue] = useState('');
     
-    // حالات الـ Stage III (الـ Loading والـ Modal والبيانات المستلمة)
+    // حالات الـ Stage III
     const [loading, setLoading] = useState(false);
     const [modalVisible, setModalVisible] = useState(false);
     const [aiResult, setAiResult] = useState(null);
@@ -24,7 +25,25 @@ const DiabetesScreen = () => {
     const loadData = async () => {
         try {
             const jsonValue = await AsyncStorage.getItem(STORAGE_KEY);
-            if (jsonValue != null) setReadings(JSON.parse(jsonValue));
+            if (jsonValue != null) {
+                const parsed = JSON.parse(jsonValue);
+                const now = Date.now();
+                
+                // === Data Retention Policy (Stage II) ===
+                // فلترة البيانات وحذف أي قراءة أقدم من 90 يوم تلقائياً
+                const filteredReadings = parsed.filter(item => {
+                    const itemTime = item.createdAt || Date.parse(item.timestamp);
+                    if (!itemTime) return true; 
+                    return (now - itemTime) <= NINETY_DAYS_MS;
+                });
+
+                setReadings(filteredReadings);
+                
+                // تحديث الذاكرة إذا تم حذف بيانات قديمة
+                if (filteredReadings.length !== parsed.length) {
+                    saveData(filteredReadings);
+                }
+            }
         } catch (e) { console.error(e); }
     };
 
@@ -33,10 +52,14 @@ const DiabetesScreen = () => {
             Alert.alert("Invalid Input", "Please enter a valid number between 20 and 600 mg/dL.");
             return;
         }
+
+        const generateUUID = () => Date.now().toString(36) + Math.random().toString(36).substring(2);
+
         const newEntry = {
-            id: new Date().getTime().toString(),
+            id: generateUUID(),
             value: parseFloat(inputValue),
-            timestamp: new Date().toLocaleString()
+            timestamp: new Date().toLocaleString(),
+            createdAt: Date.now() // إضافة طابع زمني دقيق لسياسة الحذف
         };
         const updated = [newEntry, ...readings];
         setReadings(updated);
@@ -50,7 +73,6 @@ const DiabetesScreen = () => {
         saveData(updated);
     }
 
-    // === دالة استدعاء سيرفر الـ Python Flask والذكاء الاصطناعي (Stage III) ===
     const fetchAIAssessment = async () => {
         if (readings.length === 0) {
             Alert.alert("No Data", "Please log at least one blood sugar reading before requesting an AI assessment.");
@@ -59,10 +81,7 @@ const DiabetesScreen = () => {
 
         setLoading(true);
         try {
-            // استخراج القيم الرقمية فقط وإرسالها كـ مصفوفة أرقام
             const rawValues = readings.map(r => r.value);
-
-            // تذكر تغيير الـ IP إلى الآي بي الخاص بجهازك إذا فحصت من الهاتف الخلوي
             const response = await fetch('http://10.0.2.2:5000/assess', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -73,7 +92,7 @@ const DiabetesScreen = () => {
 
             if (response.status === 200) {
                 setAiResult(result);
-                setModalVisible(true); // فتح صندوق تقرير المخاطر
+                setModalVisible(true);
             } else {
                 Alert.alert("API Error", result.error || "Failed to process data.");
             }
@@ -84,22 +103,36 @@ const DiabetesScreen = () => {
         }
     };
 
-    // حسابات الإحصائيات الفورية للـ UI
-    const total = readings.length;
-    const values = readings.map(r => r.value);
-    const highest = total > 0 ? Math.max(...values) : 0;
-    const lowest = total > 0 ? Math.min(...values) : 0;
-    const sum = values.reduce((acc, curr) => acc + curr, 0);
-    const average = total > 0 ? (sum / total).toFixed(1) : 0;
+    // === حسابات الإحصائيات السريرية المحسنة (Stage I & II) ===
+    const stats = useMemo(() => {
+        const total = readings.length;
+        if (total === 0) return { highest: 0, lowest: 0, average: 0, tir: 0, cv: 0, total: 0 };
 
-    const highCount = readings.filter(r => r.value > 180).length;
-    const lowCount = readings.filter(r => r.value < 70).length;
-    const normalPercentage = total > 0 ? (((readings.length - highCount - lowCount) / total) * 100).toFixed(0) : 0;
+        const values = readings.map(r => r.value);
+        const highest = Math.max(...values);
+        const lowest = Math.min(...values);
+        
+        const sum = values.reduce((acc, curr) => acc + curr, 0);
+        const average = sum / total;
 
-    const last7Readings = readings.slice(0, 7);
-    const maxInLast7 = last7Readings.length > 0 ? Math.max(...last7Readings.map(r => r.value)) : 1;
+        // حساب Time-in-Range (TIR) - الهدف الطبي 70-180
+        const inRangeCount = readings.filter(r => r.value >= 70 && r.value <= 180).length;
+        const tir = ((inRangeCount / total) * 100).toFixed(1);
 
-    // تحديد لون نص مستوى المخاطر داخل الـ Modal
+        // حساب Coefficient of Variation (%CV) - استقرار السكر
+        const variance = readings.reduce((acc, r) => acc + Math.pow(r.value - average, 2), 0) / total;
+        const stdDev = Math.sqrt(variance);
+        const cv = average > 0 ? ((stdDev / average) * 100).toFixed(1) : 0;
+
+        return { highest, lowest, average: average.toFixed(1), tir, cv, total };
+    }, [readings]);
+
+    const chartData = useMemo(() => {
+        const last7 = readings.slice(0, 7);
+        const max = last7.length > 0 ? Math.max(...last7.map(r => r.value)) : 1;
+        return { last7Readings: last7, maxInLast7: max };
+    }, [readings]);
+
     const getRiskColor = (risk) => {
         if (risk === 'High') return '#e74c3c';
         if (risk === 'Moderate') return '#e67e22';
@@ -110,7 +143,6 @@ const DiabetesScreen = () => {
         <View style={styles.container}>
             <Text style={styles.title}>Diabetes Tracker & Stats</Text>
 
-            {/* حقل الإدخال */}
             <View style={styles.inputSection}>
                 <TextInput
                     style={styles.input}
@@ -122,25 +154,23 @@ const DiabetesScreen = () => {
                 <Button title="Submit" onPress={handleSubmit} color="#2980b9" />
             </View>
 
-            {/* لوحة الإحصائيات */}
+            {/* لوحة الإحصائيات السريرية */}
             <View style={styles.statsPanel}>
-                <Text style={styles.sectionTitle}>📊 Lifetime Statistics</Text>
+                <Text style={styles.sectionTitle}>📊 Clinical Statistics (90-Day Retention)</Text>
                 <View style={styles.statsGrid}>
-                    <Text style={styles.statsText}>Highest: <Text style={styles.bold}>{highest}</Text></Text>
-                    <Text style={styles.statsText}>Lowest: <Text style={styles.bold}>{lowest}</Text></Text>
-                    <Text style={styles.statsText}>High Count: <Text style={[styles.bold, {color: '#e74c3c'}]}>{highCount}</Text></Text>
-                    <Text style={styles.statsText}>Low Count: <Text style={[styles.bold, {color: '#e67e22'}]}>{lowCount}</Text></Text>
-                    <Text style={styles.statsText}>Normal %: <Text style={[styles.bold, {color: '#2ecc71'}]}>{normalPercentage}%</Text></Text>
+                    <Text style={styles.statsText}>Avg: <Text style={styles.bold}>{stats.average}</Text></Text>
+                    <Text style={styles.statsText}>High: <Text style={[styles.bold, {color: '#e74c3c'}]}>{stats.highest}</Text></Text>
+                    <Text style={styles.statsText}>TIR (70-180): <Text style={[styles.bold, {color: '#2ecc71'}]}>{stats.tir}%</Text></Text>
+                    <Text style={styles.statsText}>CV (Stability): <Text style={[styles.bold, {color: stats.cv > 36 ? '#e74c3c' : '#f39c12'}]}>{stats.cv}%</Text></Text>
                 </View>
             </View>
 
-            {/* الرسم البياني لآخر 7 قراءات */}
-            {last7Readings.length > 0 && (
+            {chartData.last7Readings.length > 0 && (
                 <View style={styles.chartPanel}>
                     <Text style={styles.sectionTitle}>📈 Glucose Trends (Last 7 Entries)</Text>
-                    {last7Readings.map((item) => {
+                    {chartData.last7Readings.map((item) => {
                         const badge = getBadgeStyle(item.value);
-                        const barWidth = `${(item.value / maxInLast7) * 75}%`;
+                        const barWidth = `${(item.value / chartData.maxInLast7) * 75}%`;
                         return (
                             <View key={item.id} style={styles.chartRow}>
                                 <Text style={styles.chartValueText}>{item.value}</Text>
@@ -151,7 +181,6 @@ const DiabetesScreen = () => {
                 </View>
             )}
 
-            {/* زر استدعاء الذكاء الاصطناعي والـ Loader */}
             <View style={styles.aiSection}>
                 {loading ? (
                     <ActivityIndicator size="large" color="#9b59b6" />
@@ -161,7 +190,7 @@ const DiabetesScreen = () => {
             </View>
 
             <View style={styles.listHeader}>
-                <Text style={styles.listTitle}>History (Total: {total}, Avg: {average})</Text>
+                <Text style={styles.listTitle}>History (Total: {stats.total})</Text>
             </View>
 
             <FlatList
@@ -188,7 +217,6 @@ const DiabetesScreen = () => {
                 }}
             />
 
-            {/* === نافذة التقرير المنبثقة التفاعلية (AI Assessment Modal) === */}
             {aiResult && (
                 <Modal animationType="slide" transparent={true} visible={modalVisible}>
                     <View style={styles.modalOverlay}>
@@ -227,11 +255,11 @@ const styles = StyleSheet.create({
     title: { fontSize: 20, fontWeight: 'bold', textAlign: 'center', marginBottom: 15, color: '#2c3e50' },
     inputSection: { flexDirection: 'row', marginBottom: 15 },
     input: { flex: 1, borderWidth: 1, borderColor: '#bdc3c7', borderRadius: 5, paddingHorizontal: 10, marginRight: 10, backgroundColor: '#fff' },
-    statsPanel: { backgroundColor: '#fff', padding: 12, borderRadius: 8, marginBottom: 15, elevation: 2 },
+    statsPanel: { backgroundColor: '#fff', padding: 12, borderRadius: 8, marginBottom: 15, borderLeftWidth: 4, borderLeftColor: '#3498db', elevation: 2 },
     chartPanel: { backgroundColor: '#fff', padding: 12, borderRadius: 8, marginBottom: 15, elevation: 2 },
-    sectionTitle: { fontSize: 13, fontWeight: 'bold', color: '#34495e', marginBottom: 8 },
+    sectionTitle: { fontSize: 13, fontWeight: 'bold', color: '#34495e', marginBottom: 10 },
     statsGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between' },
-    statsText: { fontSize: 12, width: '45%', marginBottom: 4, color: '#555' },
+    statsText: { fontSize: 13, width: '48%', marginBottom: 6, color: '#555' },
     bold: { fontWeight: 'bold', color: '#2c3e50' },
     chartRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 6 },
     chartValueText: { fontSize: 11, width: 30, fontWeight: 'bold', color: '#555' },
@@ -249,7 +277,6 @@ const styles = StyleSheet.create({
     deleteBtn: { padding: 4 },
     deleteText: { fontSize: 14 },
     
-    // تصميم الـ Modal والـ Overlay
     modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center', padding: 20 },
     modalContent: { backgroundColor: '#fff', borderRadius: 12, padding: 20, width: '100%', maxWidth: 360, elevation: 5 },
     modalTitle: { fontSize: 18, fontWeight: 'bold', color: '#2c3e50', textAlign: 'center', marginBottom: 15 },
